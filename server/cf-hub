@@ -1,0 +1,290 @@
+#!/usr/bin/env ruby
+# cf-hub - claude-forwarder hub
+#
+# Accepts claude.ai tabs over WebSocket (userscript) and file deliveries from
+# cf-relay over a local unix socket; the relay's user is identified by the
+# kernel (SO_PEERCRED), each tab by its user's token.
+# Ruby standard library only.
+
+require 'socket'
+require 'openssl'
+require 'json'
+require 'yaml'
+require 'etc'
+require 'securerandom'
+require 'digest/sha1'
+require 'base64'
+require 'timeout'
+
+CONFIG = ARGV[0] || ENV['CF_CONFIG'] || '/etc/claude-forwarder/hub.yaml'
+CONF = YAML.safe_load(File.read(CONFIG)) || {}
+
+LISTEN_HOST = CONF.fetch('listen_host', '0.0.0.0')
+LISTEN_PORT = Integer(CONF.fetch('listen_port'))
+WS_PATH = CONF.fetch('ws_path', '/')
+ORIGIN = CONF.fetch('origin', 'https://claude.ai')
+SOCKET_PATH = CONF.fetch('socket', '/run/claude-forwarder/hub.sock')
+TOKENS_PATH = CONF.fetch('tokens', '/var/lib/claude-forwarder/tokens.json')
+MAX_BYTES = Integer(CONF.fetch('max_bytes', 30 * 1024 * 1024))
+TLS_CERT = CONF['tls_cert']
+TLS_KEY = CONF['tls_key']
+
+MAX_IN = 64 * 1024                        # largest message accepted from a tab
+MAX_RELAY = MAX_BYTES * 4 / 3 + 1024 * 1024  # base64 payload plus JSON overhead
+HANDSHAKE_TIMEOUT = 10
+RESULT_TIMEOUT = 15
+PING_INTERVAL = 30
+
+$stdout.sync = true
+def log(msg) = puts(msg)
+
+# ---- shared state ----
+$lock = Mutex.new
+$tabs = Hash.new { |h, k| h[k] = [] }      # user => [Tab]
+$pending = {}                              # delivery id => Queue
+$tokens = File.exist?(TOKENS_PATH) ? JSON.parse(File.read(TOKENS_PATH)) : {}  # user => token
+
+# ---- WebSocket connection ----
+class Conn
+  attr_reader :io
+
+  def initialize(io)
+    @io = io
+    @wlock = Mutex.new
+  end
+
+  def write_frame(data, op = 0x1)
+    data = data.b
+    len = data.bytesize
+    hdr = [0x80 | op].pack('C') +
+          (len < 126 ? [len].pack('C') : len < 65536 ? [126, len].pack('Cn') : [127, len].pack('CQ>'))
+    @wlock.synchronize { @io.write(hdr); @io.write(data) }
+  end
+
+  def send_json(obj) = write_frame(obj.to_json)
+
+  def close(code = 1000, reason = '')
+    write_frame([code].pack('n') + reason, 0x8) rescue nil
+    @io.close rescue nil
+  end
+
+  def read_n(n)
+    s = @io.read(n)
+    raise EOFError unless s && s.bytesize == n
+    s
+  end
+
+  # returns the next text/binary message, or nil on close
+  def read_message
+    msg = nil
+    loop do
+      b0, b1 = read_n(2).bytes
+      op = b0 & 0x0f
+      fin = b0[7] == 1
+      len = b1 & 0x7f
+      len = read_n(2).unpack1('n') if len == 126
+      len = read_n(8).unpack1('Q>') if len == 127
+      raise 'frame too large' if len > MAX_IN
+      raise 'unmasked client frame' unless b1[7] == 1
+      mask = read_n(4).bytes
+      data = read_n(len).bytes.each_with_index.map { |c, i| c ^ mask[i & 3] }.pack('C*')
+      case op
+      when 0x8 then close; return nil
+      when 0x9 then write_frame(data, 0xA); next
+      when 0xA then next
+      when 0x1, 0x2 then msg = data
+      when 0x0
+        raise 'unexpected continuation frame' unless msg
+        msg << data
+      else raise "bad opcode #{op}"
+      end
+      raise 'message too large' if msg.bytesize > MAX_IN
+      return msg.force_encoding('UTF-8') if fin
+    end
+  end
+end
+
+Tab = Struct.new(:conn, :user, :title, :focus)
+
+def handshake(io)
+  method, path, = io.gets("\r\n", 4096).to_s.split(' ')
+  headers = {}
+  while (line = io.gets("\r\n", 4096)) && line != "\r\n"
+    k, v = line.split(':', 2)
+    headers[k.strip.downcase] = v.to_s.strip
+  end
+  key = headers['sec-websocket-key']
+  unless method == 'GET' && path.to_s.split('?').first == WS_PATH && key &&
+         headers['upgrade'].to_s.downcase == 'websocket' && headers['origin'] == ORIGIN
+    io.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    return false
+  end
+  accept = Base64.strict_encode64(Digest::SHA1.digest(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'))
+  io.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" \
+           "Sec-WebSocket-Accept: #{accept}\r\n\r\n")
+  true
+end
+
+def user_for_token(tok)
+  return nil unless tok.is_a?(String) && !tok.empty?
+  $lock.synchronize { $tokens.find { |_, t| OpenSSL.secure_compare(t, tok) }&.first }
+end
+
+def tls_context
+  return nil unless TLS_CERT && TLS_KEY
+  certs = File.read(TLS_CERT).scan(/-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----/m)
+                             .map { |pem| OpenSSL::X509::Certificate.new(pem) }
+  ctx = OpenSSL::SSL::SSLContext.new
+  ctx.cert = certs.shift
+  ctx.extra_chain_cert = certs
+  ctx.key = OpenSSL::PKey.read(File.read(TLS_KEY))
+  ctx.min_version = OpenSSL::SSL::TLS1_2_VERSION
+  ctx
+end
+
+def serve_tab(sock, ctx)
+  tab = nil
+  io = sock
+  hello = nil
+  Timeout.timeout(HANDSHAKE_TIMEOUT) do
+    if ctx
+      io = OpenSSL::SSL::SSLSocket.new(sock, ctx)
+      io.sync_close = true
+      io.accept
+    end
+    return unless handshake(io)
+    conn = Conn.new(io)
+    hello = JSON.parse(conn.read_message || return) rescue nil
+    user = hello.is_a?(Hash) && hello['type'] == 'hello' && user_for_token(hello['token'])
+    unless user
+      log 'tab rejected: bad token'
+      conn.close(4001, 'bad token')
+      return
+    end
+    tab = Tab.new(conn, user, hello['title'].to_s, hello['focused'] ? Time.now.to_f : 0.0)
+  end
+  $lock.synchronize { $tabs[tab.user] << tab }
+  log "tab connected: user=#{tab.user} title=#{tab.title.inspect}"
+  while (msg = tab.conn.read_message)
+    m = JSON.parse(msg) rescue next
+    case m['type']
+    when 'title' then $lock.synchronize { tab.title = m['title'].to_s }
+    when 'focus' then $lock.synchronize { tab.focus = Time.now.to_f }
+    when 'result'
+      q = $lock.synchronize { $pending[m['id']] }
+      q&.push(m)
+    end
+  end
+rescue EOFError, IOError, SystemCallError, OpenSSL::SSL::SSLError, Timeout::Error => e
+  log "tab closed: #{e.class}" if tab
+rescue => e
+  log "tab error: #{e.class}: #{e.message}"
+ensure
+  if tab
+    $lock.synchronize { $tabs[tab.user].delete(tab) }
+    log "tab disconnected: user=#{tab.user} title=#{tab.title.inspect}"
+  end
+  io.close rescue nil
+end
+
+# ---- relay side ----
+def chat_name(tab) = tab.title.empty? ? 'untitled chat' : "\"#{tab.title}\""
+
+def route(user, chat)
+  $lock.synchronize do
+    tabs = $tabs[user]
+    return [nil, 'no claude.ai tab connected'] if tabs.empty?
+    if chat && !chat.empty?
+      re = begin
+        Regexp.new(chat, Regexp::IGNORECASE)
+      rescue RegexpError => e
+        return [nil, "bad regexp: #{e.message}"]
+      end
+      m = tabs.select { |t| t.title =~ re }
+      return [nil, "no chat title matches /#{chat}/"] if m.empty?
+      return [nil, "ambiguous, matching chats: #{m.map { |t| chat_name(t) }.join(', ')}"] if m.size > 1
+      [m.first, nil]
+    else
+      t = tabs.max_by(&:focus)
+      return [nil, 'no tab focused since it connected, use -c REGEXP'] if t.focus.zero?
+      [t, nil]
+    end
+  end
+end
+
+def deliver(user, req)
+  files = req['files']
+  return { ok: false, msg: 'no files' } unless files.is_a?(Array) && !files.empty?
+  tab, err = route(user, req['chat'])
+  return { ok: false, msg: err } unless tab
+  id = SecureRandom.hex(8)
+  q = Queue.new
+  $lock.synchronize { $pending[id] = q }
+  tab.conn.send_json(type: 'files', id: id, files: files)
+  r = Timeout.timeout(RESULT_TIMEOUT) { q.pop }
+  if r['ok']
+    log "delivered: user=#{user} files=#{files.size} to #{chat_name(tab)}"
+    { ok: true, msg: "attached to #{chat_name(tab)}" }
+  else
+    { ok: false, msg: "tab error: #{r['error']}" }
+  end
+rescue Timeout::Error
+  { ok: false, msg: 'no answer from the tab' }
+rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+  { ok: false, msg: 'tab disconnected' }
+ensure
+  $lock.synchronize { $pending.delete(id) } if id
+end
+
+def new_token(user)
+  tok = SecureRandom.urlsafe_base64(32)
+  old = $lock.synchronize do
+    $tokens[user] = tok
+    tmp = "#{TOKENS_PATH}.tmp"
+    File.write(tmp, JSON.pretty_generate($tokens), perm: 0o600)
+    File.rename(tmp, TOKENS_PATH)
+    $tabs[user].dup
+  end
+  old.each { |t| t.conn.close(4001, 'token changed') }   # tabs must reconnect with the new token
+  log "new token: user=#{user}"
+  tok
+end
+
+def serve_relay(sock)
+  uid, = sock.getpeereid
+  user = Etc.getpwuid(uid).name
+  line = sock.gets("\n", MAX_RELAY)
+  req = (JSON.parse(line) if line&.end_with?("\n")) rescue nil
+  resp = case req && req['op']
+         when 'token' then { ok: true, msg: new_token(user) }
+         when 'send' then deliver(user, req)
+         else { ok: false, msg: line&.end_with?("\n") ? 'bad request' : 'request too large or truncated' }
+         end
+  sock.puts(resp.to_json)
+rescue => e
+  log "relay error: #{e.class}: #{e.message}"
+  sock.puts({ ok: false, msg: "hub error: #{e.message}" }.to_json) rescue nil
+ensure
+  sock.close rescue nil
+end
+
+# ---- main ----
+ctx = tls_context
+File.unlink(SOCKET_PATH) if File.socket?(SOCKET_PATH)
+unix = UNIXServer.new(SOCKET_PATH)
+File.chmod(0o666, SOCKET_PATH)           # access control is done per connection via SO_PEERCRED
+tcp = TCPServer.new(LISTEN_HOST, LISTEN_PORT)
+log "cf-hub listening on #{LISTEN_HOST}:#{LISTEN_PORT} (#{ctx ? 'wss' : 'ws'}), relay socket #{SOCKET_PATH}"
+
+Thread.new { loop { s = unix.accept; Thread.new(s) { |c| serve_relay(c) } } }
+Thread.new do
+  loop do
+    sleep PING_INTERVAL
+    $lock.synchronize { $tabs.values.flatten }.each do |t|
+      t.conn.write_frame('', 0x9)
+    rescue StandardError
+      t.conn.close rescue nil
+    end
+  end
+end
+loop { s = tcp.accept; Thread.new(s) { |c| serve_tab(c, ctx) } }

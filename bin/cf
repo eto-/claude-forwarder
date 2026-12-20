@@ -1,0 +1,108 @@
+#!/bin/bash
+# cf - claude-forwarder client: send command output or files to a claude.ai chat
+#
+#   COMMAND | cf [-c REGEXP]           send stdin
+#   cf [-c REGEXP] COMMAND [ARGS...]   run COMMAND, show and send its output
+#   cf [-c REGEXP] [-f] FILE|DIR...    send files (a directory becomes a zip)
+#   cf --token                         (re)generate your browser token on the hub
+#
+# Configuration: CF_HOST, the ssh destination of the hub ("-" when running on
+# the hub host itself), from the environment or from
+# ~/.config/claude-forwarder/config (shell syntax). CF_RELAY overrides the
+# relay command (default cf-relay).
+
+conf="${XDG_CONFIG_HOME:-$HOME/.config}/claude-forwarder/config"
+[ -r "$conf" ] && . "$conf"
+: "${CF_RELAY:=cf-relay}"
+
+usage() {
+  sed -n '3,7s/^# \{0,1\}//p' "$0" >&2
+  exit 2
+}
+
+die() {
+  echo "cf: $*" >&2
+  exit 1
+}
+
+# single-quote a word for the remote shell
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+relay() {
+  if [ "$CF_HOST" = - ]; then
+    eval "$CF_RELAY $*"
+  else
+    ssh -C "$CF_HOST" "$CF_RELAY $*"
+  fi
+}
+
+[ -n "$CF_HOST" ] || die "CF_HOST not set (environment or $conf)"
+
+chat= force_files=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c) [ $# -ge 2 ] || usage; chat=$2; shift 2 ;;
+    -f) force_files=1; shift ;;
+    --token) relay --token; exit ;;
+    -h|--help) usage ;;
+    --) shift; break ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+done
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+stamp="$(hostname -s)_$(date +%Y%m%d-%H%M%S)"
+paths=() names=() rc=0
+
+is_command() {
+  case "$1" in
+    */*) [ -f "$1" ] && [ -x "$1" ] ;;
+    *) type -P -- "$1" >/dev/null ;;
+  esac
+}
+
+if [ $# -eq 0 ]; then
+  [ -t 0 ] && usage
+  out="$tmp/${stamp}_stdin.txt"
+  cat > "$out"
+  paths+=("$out") names+=("${out##*/}")
+elif [ -z "$force_files" ] && is_command "$1"; then
+  out="$tmp/${stamp}_$(basename -- "$1").txt"
+  {
+    printf '$ %s\n' "$*"
+    "$@" 2>&1 | tee /dev/stderr
+    rc=${PIPESTATUS[0]}
+  } > "$out"
+  [ "$rc" -ne 0 ] && { mv "$out" "${out%.txt}_rc$rc.txt"; out="${out%.txt}_rc$rc.txt"; }
+  paths+=("$out") names+=("${out##*/}")
+else
+  for f; do
+    if [ -d "$f" ]; then
+      d=$(cd -- "$f" && pwd) || exit 1
+      base=$(basename -- "$d")
+      while IFS= read -r -d '' p; do
+        paths+=("$p") names+=("$base/${p#"$d"/}")
+      done < <(find -L "$d" -type f -print0)
+    elif [ -f "$f" ]; then
+      paths+=("$f") names+=("$(basename -- "$f")")
+    else
+      die "$f: not a command, file or directory"
+    fi
+  done
+  [ ${#paths[@]} -gt 0 ] || die "nothing to send"
+fi
+
+{
+  echo cf1
+  for i in "${!paths[@]}"; do
+    printf '%s %s\n' "$(wc -c < "${paths[$i]}" | tr -d ' ')" "${names[$i]}"
+    cat -- "${paths[$i]}"
+  done
+} | relay "${chat:+-c $(quote "$chat")}"
+status=$?
+[ $status -ne 0 ] && exit $status
+exit "$rc"

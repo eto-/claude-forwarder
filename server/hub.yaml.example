@@ -1,0 +1,14 @@
+# claude-forwarder hub configuration: /etc/claude-forwarder/hub.yaml
+# Must be readable by all users (cf-relay reads socket and max_bytes): no secrets here.
+
+listen_host: 0.0.0.0
+listen_port: 8443            # example: use the port opened for the hub
+ws_path: /
+# TLS certificate chain and key, readable by the hub user.
+# Remove both to serve plain ws behind a TLS reverse proxy.
+tls_cert: /etc/claude-forwarder/fullchain.pem
+tls_key: /etc/claude-forwarder/privkey.pem
+origin: https://claude.ai
+socket: /run/claude-forwarder/hub.sock
+tokens: /var/lib/claude-forwarder/tokens.json
+max_bytes: 31457280          # total payload of one cf call

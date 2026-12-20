@@ -1,0 +1,22 @@
+[Unit]
+Description=claude-forwarder hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=cf-hub
+ExecStart=/usr/local/bin/cf-hub /etc/claude-forwarder/hub.yaml
+RuntimeDirectory=claude-forwarder
+RuntimeDirectoryMode=0755
+StateDirectory=claude-forwarder
+StateDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# needed only for a listen_port below 1024
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

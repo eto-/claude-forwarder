@@ -1,0 +1,103 @@
+#!/usr/bin/env ruby
+# cf-relay - claude-forwarder relay, run by cf (usually over ssh) on the hub host
+#
+#   cf-relay [-c REGEXP]   read a cf stream on stdin and hand it to the hub
+#   cf-relay --token       (re)generate the browser token of the calling user
+#
+# Stream format: "cf1\n", then for each file "<size> <name>\n<size bytes>".
+# A name containing "/" is a member of a directory: all members sharing the
+# first path component are packed into one "<component>.zip" attachment.
+
+require 'socket'
+require 'json'
+require 'yaml'
+require 'base64'
+require 'zlib'
+require 'shellwords'
+
+CONFIG = ENV['CF_CONFIG'] || '/etc/claude-forwarder/hub.yaml'
+conf = (File.readable?(CONFIG) && YAML.safe_load(File.read(CONFIG))) || {}
+SOCKET_PATH = conf.fetch('socket', '/run/claude-forwarder/hub.sock')
+MAX_BYTES = Integer(conf.fetch('max_bytes', 30 * 1024 * 1024))
+
+MIME = {
+  'txt' => 'text/plain', 'log' => 'text/plain', 'csv' => 'text/csv', 'md' => 'text/markdown',
+  'json' => 'application/json', 'pdf' => 'application/pdf', 'zip' => 'application/zip',
+  'png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'gif' => 'image/gif',
+  'webp' => 'image/webp', 'svg' => 'image/svg+xml', 'html' => 'text/html'
+}.freeze
+
+def die(msg)
+  warn "cf: #{msg}"
+  exit 1
+end
+
+def request(req)
+  UNIXSocket.open(SOCKET_PATH) do |s|
+    s.puts(req.to_json)
+    JSON.parse(s.gets || die('no answer from the hub'))
+  end
+rescue Errno::ENOENT, Errno::ECONNREFUSED
+  die 'hub not running'
+end
+
+# store-only zip, enough for attachments
+def zip(entries)
+  out = ''.b
+  central = ''.b
+  entries.each do |name, data|
+    n = name.b
+    crc = Zlib.crc32(data)
+    size = data.bytesize
+    central << [0x02014b50, 20, 20, 0x800, 0, 0, 33, crc, size, size, n.bytesize, 0, 0, 0, 0, 0, out.bytesize]
+               .pack('VvvvvvvVVVvvvvvVV') << n
+    out << [0x04034b50, 20, 0x800, 0, 0, 33, crc, size, size, n.bytesize, 0].pack('VvvvvvVVVvv') << n << data
+  end
+  out + central + [0x06054b50, 0, 0, entries.size, entries.size, central.bytesize, out.bytesize, 0].pack('VvvvvVVv')
+end
+
+def attachment(name, data)
+  { name: name, mime: MIME.fetch(File.extname(name).delete('.').downcase, 'application/octet-stream'),
+    data: Base64.strict_encode64(data) }
+end
+
+# as a forced command (restrict,command="cf-relay" in authorized_keys) the
+# arguments arrive in SSH_ORIGINAL_COMMAND: only -c and --token are accepted
+if ARGV.empty? && ENV['SSH_ORIGINAL_COMMAND']
+  ARGV.replace((Shellwords.split(ENV['SSH_ORIGINAL_COMMAND']) rescue []).drop(1))
+end
+
+chat = nil
+until ARGV.empty?
+  case (a = ARGV.shift)
+  when '--token'
+    r = request(op: 'token')
+    r['ok'] ? puts(r['msg']) : die(r['msg'])
+    exit
+  when '-c' then chat = ARGV.shift or die '-c needs a REGEXP'
+  else die "unknown argument #{a}"
+  end
+end
+
+input = $stdin.binmode
+die 'bad input stream' unless input.gets == "cf1\n"
+plain = []
+dirs = Hash.new { |h, k| h[k] = [] }
+total = 0
+while (line = input.gets)
+  size, name = line.chomp.split(' ', 2)
+  size = Integer(size, exception: false)
+  die 'bad input stream' unless size && name && !name.empty?
+  total += size
+  die "too large (limit #{MAX_BYTES} bytes)" if total > MAX_BYTES
+  data = input.read(size) || ''.b
+  die 'truncated input stream' unless data.bytesize == size
+  top, inner = name.split('/', 2)
+  inner ? dirs[top] << [name, data] : plain << [name, data]
+end
+die 'nothing to send' if plain.empty? && dirs.empty?
+
+files = plain.map { |n, d| attachment(n, d) } + dirs.map { |top, entries| attachment("#{top}.zip", zip(entries)) }
+r = request(op: 'send', chat: chat, files: files)
+warn "cf: #{r['msg']}"
+exit(r['ok'] ? 0 : 1)

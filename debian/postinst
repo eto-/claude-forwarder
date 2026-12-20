@@ -1,8 +1,0 @@
-#!/bin/sh
-set -e
-
-if [ "$1" = configure ] && ! getent passwd cf-hub >/dev/null; then
-	adduser --system --group --no-create-home --home /nonexistent --quiet cf-hub
-fi
-
-#DEBHELPER#

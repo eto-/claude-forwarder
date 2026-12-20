@@ -35,20 +35,23 @@ One Debian package for both clients and hub:
     sudo apt install ../claude-forwarder_*_all.deb
 
 It installs `cf`, `cf-hub`, `cf-relay`, the userscript in
-`/usr/share/claude-forwarder/`, the `cf-hub` system user and the
-`cf-hub.service` unit, which is neither enabled nor started. Ruby and
+`/usr/share/claude-forwarder/` and the `cf-hub.service` unit (systemd
+`DynamicUser`, no system user to create), which is neither enabled nor started. Ruby and
 openssh-server are only recommended: clients need neither.
 
 ### Hub
 
-1. Edit `/etc/claude-forwarder/hub.yaml` (port, TLS certificate) and open the
-   port in the firewall.
+1. Edit `/etc/claude-forwarder/hub.yaml` (port) and open the port in the firewall.
 2. The browser needs a valid certificate for the hub's name, e.g. from Let's
-   Encrypt. The key must be readable by `cf-hub`: copy `fullchain.pem` and
-   `privkey.pem` to `/etc/claude-forwarder/` (owner `root:cf-hub`, mode 640),
-   also from a certbot deploy hook on renewal followed by a restart of the hub.
-   Alternatively remove `tls_*` from the config and put the hub behind a TLS
-   reverse proxy.
+   Encrypt (certbot). systemd hands it to the hub (`LoadCredential=`), so link it:
+
+       sudo ln -s /etc/letsencrypt/live/HOST/fullchain.pem /etc/claude-forwarder/fullchain.pem
+       sudo ln -s /etc/letsencrypt/live/HOST/privkey.pem /etc/claude-forwarder/privkey.pem
+
+   and restart the hub on renewal, e.g. with certbot's
+   `--deploy-hook "systemctl try-restart cf-hub"`.
+   Behind a TLS reverse proxy instead, clear both `LoadCredential=` lines
+   with `systemctl edit cf-hub`.
 3. `sudo systemctl enable --now cf-hub`
 
 ### Clients

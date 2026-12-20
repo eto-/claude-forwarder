@@ -4,10 +4,11 @@
 listen_host: 0.0.0.0
 listen_port: 8443            # example: use the port opened for the hub
 ws_path: /
-# TLS certificate chain and key, readable by the hub user.
-# Remove both to serve plain ws behind a TLS reverse proxy.
-tls_cert: /etc/claude-forwarder/fullchain.pem
-tls_key: /etc/claude-forwarder/privkey.pem
+# TLS: under systemd the certificate is passed by LoadCredential= in
+# cf-hub.service and these two are ignored; they are used only when cf-hub is
+# run by hand. Without any certificate the hub serves plain ws (reverse proxy).
+#tls_cert: /etc/claude-forwarder/fullchain.pem
+#tls_key: /etc/claude-forwarder/privkey.pem
 origin: https://claude.ai
 socket: /run/claude-forwarder/hub.sock
 tokens: /var/lib/claude-forwarder/tokens.json

@@ -26,8 +26,11 @@ ORIGIN = CONF.fetch('origin', 'https://claude.ai')
 SOCKET_PATH = CONF.fetch('socket', '/run/claude-forwarder/hub.sock')
 TOKENS_PATH = CONF.fetch('tokens', '/var/lib/claude-forwarder/tokens.json')
 MAX_BYTES = Integer(CONF.fetch('max_bytes', 30 * 1024 * 1024))
-TLS_CERT = CONF['tls_cert']
-TLS_KEY = CONF['tls_key']
+# under systemd the certificate comes from LoadCredential=, else from the config
+CRED_DIR = ENV['CREDENTIALS_DIRECTORY']
+def credential(name) = CRED_DIR && File.exist?(File.join(CRED_DIR, name)) ? File.join(CRED_DIR, name) : CONF[name]
+TLS_CERT = credential('tls_cert')
+TLS_KEY = credential('tls_key')
 
 MAX_IN = 64 * 1024                        # largest message accepted from a tab
 MAX_RELAY = MAX_BYTES * 4 / 3 + 1024 * 1024  # base64 payload plus JSON overhead

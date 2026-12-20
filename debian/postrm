@@ -2,7 +2,7 @@
 set -e
 
 if [ "$1" = purge ]; then
-	rm -rf /var/lib/claude-forwarder
+	rm -rf /var/lib/claude-forwarder /var/lib/private/claude-forwarder
 fi
 
 #DEBHELPER#

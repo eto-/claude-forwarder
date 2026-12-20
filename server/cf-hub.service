@@ -4,7 +4,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=cf-hub
+DynamicUser=yes
+# TLS certificate chain and key, e.g. symlinks to /etc/letsencrypt/live/HOST/*.pem.
+# Behind a TLS reverse proxy clear both with a drop-in: systemctl edit cf-hub
+LoadCredential=tls_cert:/etc/claude-forwarder/fullchain.pem
+LoadCredential=tls_key:/etc/claude-forwarder/privkey.pem
 ExecStart=/usr/bin/cf-hub /etc/claude-forwarder/hub.yaml
 RuntimeDirectory=claude-forwarder
 RuntimeDirectoryMode=0755

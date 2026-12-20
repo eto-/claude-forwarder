@@ -1,0 +1,4 @@
+bin/cf usr/bin
+server/cf-hub usr/bin
+server/cf-relay usr/bin
+userscript/claude-forwarder.user.js usr/share/claude-forwarder

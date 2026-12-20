@@ -1,0 +1,7 @@
+debian/claude-forwarder/
+debian/files
+debian/*.substvars
+debian/*.debhelper
+debian/*.debhelper.log
+debian/debhelper-build-stamp
+debian/.debhelper/

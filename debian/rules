@@ -1,0 +1,10 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+execute_after_dh_install:
+	install -D -m 644 server/hub.yaml.example debian/claude-forwarder/etc/claude-forwarder/hub.yaml
+
+override_dh_installsystemd:
+	dh_installsystemd --name=cf-hub --no-enable --no-start

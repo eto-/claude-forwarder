@@ -27,31 +27,39 @@ you write and send the message yourself.
    `-c REGEXP` (no match or more than one match is an error).
 4. The userscript attaches the files through the composer's file input.
 
-## Hub installation (Linux, systemd, Ruby >= 3.0)
+## Installation
 
-    sudo useradd --system --no-create-home --shell /usr/sbin/nologin cf-hub
-    sudo install -m 755 server/cf-hub server/cf-relay /usr/local/bin/
-    sudo install -d /etc/claude-forwarder
-    sudo install -m 644 server/hub.yaml.example /etc/claude-forwarder/hub.yaml   # then edit it
-    sudo install -m 644 server/cf-hub.service /etc/systemd/system/
-    sudo systemctl enable --now cf-hub
+One Debian package for both clients and hub:
 
-The browser needs a valid certificate for the hub's name, e.g. from Let's
-Encrypt. The key must be readable by `cf-hub`: copy `fullchain.pem` and
-`privkey.pem` to `/etc/claude-forwarder/` (owner `root:cf-hub`, mode 640) and
-restart the hub, also from a certbot deploy hook on renewal. Alternatively
-remove `tls_*` from the config and put the hub behind a TLS reverse proxy.
-Open `listen_port` in the firewall.
+    dpkg-buildpackage -us -uc -b      # needs debhelper
+    sudo apt install ../claude-forwarder_*_all.deb
 
-## Client installation
+It installs `cf`, `cf-hub`, `cf-relay`, the userscript in
+`/usr/share/claude-forwarder/`, the `cf-hub` system user and the
+`cf-hub.service` unit, which is neither enabled nor started. Ruby and
+openssh-server are only recommended: clients need neither.
 
-Copy `bin/cf` somewhere in your `PATH` on every machine you work from, and set
-the hub's ssh destination:
+### Hub
+
+1. Edit `/etc/claude-forwarder/hub.yaml` (port, TLS certificate) and open the
+   port in the firewall.
+2. The browser needs a valid certificate for the hub's name, e.g. from Let's
+   Encrypt. The key must be readable by `cf-hub`: copy `fullchain.pem` and
+   `privkey.pem` to `/etc/claude-forwarder/` (owner `root:cf-hub`, mode 640),
+   also from a certbot deploy hook on renewal followed by a restart of the hub.
+   Alternatively remove `tls_*` from the config and put the hub behind a TLS
+   reverse proxy.
+3. `sudo systemctl enable --now cf-hub`
+
+### Clients
+
+Set the hub's ssh destination on every machine you work from:
 
     mkdir -p ~/.config/claude-forwarder
     echo 'CF_HOST=user@hub.example.org' > ~/.config/claude-forwarder/config
 
-On the hub host itself use `CF_HOST=-` (no ssh).
+On the hub host itself use `CF_HOST=-` (no ssh). Without the package, copying
+`bin/cf` into the `PATH` is enough on a client.
 
 ## Browser
 

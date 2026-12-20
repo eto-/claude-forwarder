@@ -37,7 +37,7 @@ One Debian package for both clients and hub:
 It installs `cf`, `cf-hub`, `cf-relay`, the userscript in
 `/usr/share/claude-forwarder/` and the `cf-hub.service` unit (systemd
 `DynamicUser`, no system user to create), which is neither enabled nor started. Ruby and
-openssh-server are only recommended: clients need neither.
+openssh-server are only suggested: install them on the hub host.
 
 ### Hub
 

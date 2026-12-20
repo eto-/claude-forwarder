@@ -10,8 +10,7 @@ Rules-Requires-Root: no
 Package: claude-forwarder
 Architecture: all
 Depends: ${misc:Depends}, openssh-client
-Recommends: ruby (>= 1:3.0), openssh-server
-Suggests: certbot
+Suggests: ruby (>= 1:3.0), openssh-server, certbot
 Description: send terminal output and files to a claude.ai chat
  cf packs stdin, command output or files and forwards them over ssh to a hub,
  which attaches them to a claude.ai tab running the provided Tampermonkey
